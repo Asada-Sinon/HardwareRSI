@@ -27,22 +27,22 @@ import warp as wp
 
 @dataclass
 class DiffMPMConfig3D:
-    domain_x: float = 1.6
-    domain_y: float = 0.6
-    domain_z: float = 0.6
-    nx: int = 48
-    ny: int = 18
-    nz: int = 18
-    dt: float = 5.0e-4
-    n_steps: int = 1800              # 1800 * 5.0e-4 = 0.90 s
+    domain_x: float = 3.2
+    domain_y: float = 0.8
+    domain_z: float = 0.8
+    nx: int = 96
+    ny: int = 24
+    nz: int = 24
+    dt: float = 2.5e-4
+    n_steps: int = 2400              # 2400 * 2.5e-4 = 0.60 s
     gravity_y: float = -9.8
     rho: float = 1.0
     nu: float = 0.3
     ground_y: float = 0.08
     ground_friction: float = 1.5     # isotropic 3D Coulomb friction mu
-    damping: float = 3.0             # viscous damping (1/s)
+    damping: float = 4.0             # viscous damping (1/s)
     A_max: float = 1.0
-    act_stress_scale: float = 150.0  # peak active muscle stress
+    act_stress_scale: float = 135.0  # peak active muscle stress
     ramp_time: float = 0.05
     device: str = "cuda:0"
 

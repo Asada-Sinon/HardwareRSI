@@ -1,20 +1,19 @@
 """
-Step 2 (3D): End-to-end differentiable 3D hardware morphology evolution.
+End-to-end differentiable 3D hardware morphology evolution on a long flat runway.
 
-Evolves a 3D soft rectangular embryo on flat high-friction ground (y = 0.08) with:
+Evolves a 3D cubic embryo (solid core + low-alpha outer latent growth cells) with:
   - Sculpted 3D morphology (alpha) & bone/muscle differentiation (bone, E)
   - Learnable 3D muscle fiber direction field d_p(u, v, w) in S^2
   - Learnable global driving frequency omega + dual harmonics (omega + 2*omega)
 
-Outputs (strictly .mp4 and .png only, no .html or .gif) to outputs/exp03_3d_evo/:
-  1. evolution_comparison_3d.mp4
-  2. morphology_timelapse_3d.mp4
-  3. training_curves_3d.png
+Outputs to outputs/<out_name>/:
+  1. final_motion_3views.mp4   (Front X-Y, Left Z-Y, and Top X-Z orthographic views)
+  2. evolution_process.mp4     (Morphology & fiber-field evolution timelapse)
+  3. training_curves.png       (Loss decrease & velocity increase curves)
 """
 
 import os
 import sys
-import math
 import time
 import json
 import argparse
@@ -26,8 +25,9 @@ import warp as wp
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
 from matplotlib.colors import Normalize
+from matplotlib.gridspec import GridSpec
+from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
 import imageio.v2 as imageio
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -68,24 +68,209 @@ def compute_particle_rgba_3d(
     return np.concatenate([rgb, vis_alpha[:, None]], axis=-1).astype(np.float32)
 
 
+def render_final_motion_3views_mp4(
+    rollout: Dict[str, object],
+    ground_y: float,
+    domain_x: float,
+    domain_y: float,
+    domain_z: float,
+    a_max: float,
+    out_mp4: str,
+    fps: int = 30,
+):
+    """
+    Render final evolved motion in 3 orthographic views:
+      - Front View (X-Y plane, side elevation along runway)
+      - Left View  (Z-Y plane, cross-section)
+      - Top View   (X-Z plane, plan view)
+    """
+    os.makedirs(os.path.dirname(out_mp4), exist_ok=True)
+
+    bg_color = "#0b1120"
+    panel_color = "#0f172a"
+    grid_color = "#1e293b"
+    ref_color = "#334155"
+    ground_color = "#38bdf8"
+    text_color = "#f1f5f9"
+    subtext_color = "#94a3b8"
+    com_color = "#fbbf24"
+
+    alpha_np = rollout["alpha"]
+    bone_np = rollout["bone"]
+    solid = alpha_np >= 0.25
+    a_s = alpha_np[solid]
+    b_s = bone_np[solid]
+    sizes = 7.0 + 11.0 * a_s
+
+    frames_x = rollout["frames_x"]
+    frames_act = rollout["frames_act"]
+    frames_t = rollout["frames_t"]
+    n_frames = len(frames_x)
+
+    coms = np.array([compute_weighted_com_3d(fx, alpha_np) for fx in frames_x], dtype=np.float32)
+    x0_c = float(coms[0, 0])
+    y_max_view = min(domain_y, max(0.55, float(max(fx[solid, 1].max() for fx in frames_x if np.any(solid)) + 0.10)))
+
+    fig = plt.figure(figsize=(14.8, 7.6), dpi=110)
+    fig.patch.set_facecolor(bg_color)
+    gs = GridSpec(2, 2, width_ratios=[3.6, 1.05], height_ratios=[1.0, 1.0], left=0.055, right=0.96, top=0.89, bottom=0.08, wspace=0.16, hspace=0.30)
+
+    ax_front = fig.add_subplot(gs[0, 0])  # X-Y
+    ax_top = fig.add_subplot(gs[1, 0])    # X-Z
+    ax_left = fig.add_subplot(gs[0, 1])   # Z-Y
+    ax_info = fig.add_subplot(gs[1, 1])   # Telemetry + Colorbar
+
+    title_txt = fig.suptitle("", color=text_color, fontsize=13.5, fontweight="bold", y=0.96)
+
+    def setup_axes():
+        # Front View (X-Y)
+        ax_front.set_facecolor(panel_color)
+        ax_front.set_xlim(0.0, domain_x)
+        ax_front.set_ylim(0.0, y_max_view)
+        ax_front.set_aspect("equal", adjustable="box")
+        ax_front.set_title("Front View (X-Y)", color=text_color, fontsize=10.5, fontweight="bold", loc="left", pad=5)
+        ax_front.set_xlabel("x (m)", color=subtext_color, fontsize=8.5)
+        ax_front.set_ylabel("y (m)", color=subtext_color, fontsize=8.5)
+        ax_front.tick_params(colors=subtext_color, labelsize=8)
+        for sp in ax_front.spines.values():
+            sp.set_color(ref_color)
+        ax_front.grid(True, color=grid_color, linestyle=":", linewidth=0.7)
+        ax_front.axhspan(0.0, ground_y, color="#172554", alpha=0.55, zorder=1)
+        ax_front.axhline(ground_y, color=ground_color, linewidth=1.6, zorder=2)
+        ax_front.axvline(x0_c, color="#475569", linestyle="--", linewidth=1.0, zorder=2)
+
+        # Top View (X-Z)
+        ax_top.set_facecolor(panel_color)
+        ax_top.set_xlim(0.0, domain_x)
+        ax_top.set_ylim(0.0, domain_z)
+        ax_top.set_aspect("equal", adjustable="box")
+        ax_top.set_title("Top View (X-Z)", color=text_color, fontsize=10.5, fontweight="bold", loc="left", pad=5)
+        ax_top.set_xlabel("x (m)", color=subtext_color, fontsize=8.5)
+        ax_top.set_ylabel("z (m)", color=subtext_color, fontsize=8.5)
+        ax_top.tick_params(colors=subtext_color, labelsize=8)
+        for sp in ax_top.spines.values():
+            sp.set_color(ref_color)
+        ax_top.grid(True, color=grid_color, linestyle=":", linewidth=0.7)
+        ax_top.axvline(x0_c, color="#475569", linestyle="--", linewidth=1.0, zorder=2)
+        ax_top.axhline(0.5 * domain_z, color="#334155", linestyle=":", linewidth=0.9, zorder=1)
+
+        # Left View (Z-Y)
+        ax_left.set_facecolor(panel_color)
+        ax_left.set_xlim(0.0, domain_z)
+        ax_left.set_ylim(0.0, y_max_view)
+        ax_left.set_aspect("equal", adjustable="box")
+        ax_left.set_title("Left View (Z-Y)", color=text_color, fontsize=10.5, fontweight="bold", loc="left", pad=5)
+        ax_left.set_xlabel("z (m)", color=subtext_color, fontsize=8.5)
+        ax_left.set_ylabel("y (m)", color=subtext_color, fontsize=8.5)
+        ax_left.tick_params(colors=subtext_color, labelsize=8)
+        for sp in ax_left.spines.values():
+            sp.set_color(ref_color)
+        ax_left.grid(True, color=grid_color, linestyle=":", linewidth=0.7)
+        ax_left.axhspan(0.0, ground_y, color="#172554", alpha=0.55, zorder=1)
+        ax_left.axhline(ground_y, color=ground_color, linewidth=1.6, zorder=2)
+
+    setup_axes()
+
+    # Static colorbar + telemetry box in ax_info
+    ax_info.set_facecolor(panel_color)
+    ax_info.set_xticks([])
+    ax_info.set_yticks([])
+    for sp in ax_info.spines.values():
+        sp.set_color(ref_color)
+    info_txt = ax_info.text(
+        0.08, 0.90, "", transform=ax_info.transAxes,
+        color=text_color, fontsize=9.2, family="monospace", va="top", linespacing=1.55,
+    )
+    sm = plt.cm.ScalarMappable(cmap=plt.get_cmap("coolwarm"), norm=Normalize(vmin=-a_max, vmax=a_max))
+    sm.set_array([])
+    cax = ax_info.inset_axes([0.08, 0.14, 0.84, 0.10])
+    cbar = fig.colorbar(sm, cax=cax, orientation="horizontal")
+    cbar.set_label("Muscle Act (Blue Relax <-> Red Contract)", color=subtext_color, fontsize=7.8)
+    cbar.ax.tick_params(colors=subtext_color, labelsize=7.5)
+
+    # Dynamic artists
+    sc_front = ax_front.scatter([], [], s=[], edgecolors="none", zorder=4)
+    sc_top = ax_top.scatter([], [], s=[], edgecolors="none", zorder=4)
+    sc_left = ax_left.scatter([], [], s=[], edgecolors="none", zorder=4)
+
+    tr_front, = ax_front.plot([], [], color=com_color, linestyle="--", linewidth=1.5, zorder=5)
+    tr_top, = ax_top.plot([], [], color=com_color, linestyle="--", linewidth=1.5, zorder=5)
+    tr_left, = ax_left.plot([], [], color=com_color, linestyle="--", linewidth=1.5, zorder=5)
+
+    dot_front = ax_front.scatter([], [], color=com_color, s=28, edgecolors=bg_color, zorder=6)
+    dot_top = ax_top.scatter([], [], color=com_color, s=28, edgecolors=bg_color, zorder=6)
+    dot_left = ax_left.scatter([], [], color=com_color, s=28, edgecolors=bg_color, zorder=6)
+
+    writer = imageio.get_writer(out_mp4, fps=fps, codec="libx264", quality=8, macro_block_size=1)
+    try:
+        frame_indices = list(range(n_frames)) + [n_frames - 1] * max(1, fps // 2)
+        for f_idx in frame_indices:
+            pts = frames_x[f_idx][solid]
+            fact = frames_act[f_idx][solid]
+            t_now = frames_t[f_idx]
+            rgba = compute_particle_rgba_3d(a_s, b_s, fact, a_max=a_max)
+
+            # Depth-sort per orthographic projection so nearer particles render on top
+            ord_f = np.argsort(pts[:, 2])   # Front (X-Y): larger Z closer
+            ord_t = np.argsort(pts[:, 1])   # Top   (X-Z): larger Y closer
+            ord_l = np.argsort(-pts[:, 0])  # Left  (Z-Y): smaller X closer
+
+            sc_front.set_offsets(pts[ord_f][:, [0, 1]])
+            sc_front.set_color(rgba[ord_f])
+            sc_front.set_sizes(sizes[ord_f])
+
+            sc_top.set_offsets(pts[ord_t][:, [0, 2]])
+            sc_top.set_color(rgba[ord_t])
+            sc_top.set_sizes(sizes[ord_t])
+
+            sc_left.set_offsets(pts[ord_l][:, [2, 1]])
+            sc_left.set_color(rgba[ord_l])
+            sc_left.set_sizes(sizes[ord_l])
+
+            c_seg = coms[: f_idx + 1]
+            tr_front.set_data(c_seg[:, 0], c_seg[:, 1])
+            tr_top.set_data(c_seg[:, 0], c_seg[:, 2])
+            tr_left.set_data(c_seg[:, 2], c_seg[:, 1])
+
+            dot_front.set_offsets([[coms[f_idx, 0], coms[f_idx, 1]]])
+            dot_top.set_offsets([[coms[f_idx, 0], coms[f_idx, 2]]])
+            dot_left.set_offsets([[coms[f_idx, 2], coms[f_idx, 1]]])
+
+            dx_now = float(coms[f_idx, 0] - coms[0, 0])
+            vx_now = dx_now / max(t_now, 1e-6) if t_now > 1e-5 else 0.0
+            title_txt.set_text(
+                f"Final 3D Motion (3-View Projection)  |  {rollout['label']}  |  t = {t_now:.2f} s  |  Δx = {dx_now:+.3f} m"
+            )
+            info_txt.set_text(
+                f"Time     : {t_now:6.2f} s\n"
+                f"Δx       : {dx_now:+6.3f} m\n"
+                f"v_x_avg  : {vx_now:+6.3f} m/s\n"
+                f"Freq     : {rollout['freq_hz']:6.2f} Hz\n"
+                f"Solid    : {int(solid.sum())}/{len(alpha_np)}\n"
+                f"White=Bone | Color=Muscle"
+            )
+            writer.append_data(fig_to_rgb_array(fig))
+    finally:
+        writer.close()
+        plt.close(fig)
+
+
 def style_3d_axes(ax, xlim, zlim, ylim, ground_y: float, bg_panel="#0f172a"):
-    """Note: in matplotlib 3D, vertical axis is Z-plot, so we map (x, z, y) -> (X_plot, Y_plot, Z_plot)."""
+    """Map world (x, z, y) -> matplotlib 3D (X, Y, Z) so y is vertical."""
     ax.set_facecolor(bg_panel)
     ax.set_xlim(*xlim)
     ax.set_ylim(*zlim)
     ax.set_zlim(*ylim)
     ax.set_box_aspect((xlim[1] - xlim[0], zlim[1] - zlim[0], ylim[1] - ylim[0]))
-    ax.view_init(elev=22, azim=-72)
+    ax.view_init(elev=24, azim=-60)
 
-    # Dark panes
     for axis in (ax.xaxis, ax.yaxis, ax.zaxis):
         axis.pane.set_facecolor((0.06, 0.09, 0.16, 0.95))
         axis.pane.set_edgecolor("#1e293b")
         axis._axinfo["grid"]["color"] = (0.18, 0.24, 0.35, 0.45)
 
-    # Ground plane wireframe at y = ground_y
-    gx = np.linspace(xlim[0], xlim[1], 9)
-    gz = np.linspace(zlim[0], zlim[1], 5)
+    gx = np.linspace(xlim[0], xlim[1], 7)
+    gz = np.linspace(zlim[0], zlim[1], 7)
     GX, GZ = np.meshgrid(gx, gz)
     GY = np.full_like(GX, ground_y)
     ax.plot_wireframe(GX, GZ, GY, color="#38bdf8", alpha=0.22, linewidth=0.7)
@@ -96,111 +281,37 @@ def style_3d_axes(ax, xlim, zlim, ylim, ground_y: float, bg_panel="#0f172a"):
     ax.set_zlabel("y (m)", color="#94a3b8", fontsize=8.5, labelpad=2)
 
 
-def render_evolution_comparison_3d_mp4(
-    rollouts: List[Dict[str, object]],
-    ground_y: float,
-    domain_x: float,
-    a_max: float,
-    out_mp4: str,
-    fps: int = 30,
-):
-    """Render 3 stacked 3D perspective panels (Epoch 0, Mid, Best/Final) into one MP4."""
-    os.makedirs(os.path.dirname(out_mp4), exist_ok=True)
-    bg_color = "#0b1120"
-    text_color = "#f1f5f9"
-    subtext_color = "#94a3b8"
-    com_color = "#fbbf24"
-
-    fig = plt.figure(figsize=(12.4, 9.2), dpi=105)
-    fig.patch.set_facecolor(bg_color)
-    fig.suptitle(
-        "3D Differentiable Hardware Evolution — Learnable Fibers + Frequency + Dual Harmonics",
-        color=text_color,
-        fontsize=13,
-        fontweight="bold",
-        y=0.975,
-    )
-
-    n_frames = min(len(r["frames_x"]) for r in rollouts)
-    axes = []
-    com_histories = []
-
-    for idx, r in enumerate(rollouts):
-        ax = fig.add_subplot(3, 1, idx + 1, projection="3d")
-        axes.append(ax)
-        alpha_np = r["alpha"]
-        coms = np.array([compute_weighted_com_3d(fx, alpha_np) for fx in r["frames_x"][:n_frames]], dtype=np.float32)
-        com_histories.append(coms)
-
-    fig.subplots_adjust(left=0.02, right=0.91, top=0.93, bottom=0.04, hspace=0.14)
-
-    # Shared colorbar
-    cax = fig.add_axes([0.925, 0.14, 0.015, 0.72])
-    sm = plt.cm.ScalarMappable(cmap=plt.get_cmap("coolwarm"), norm=Normalize(vmin=-a_max, vmax=a_max))
-    sm.set_array([])
-    cbar = fig.colorbar(sm, cax=cax)
-    cbar.set_label("Muscle Activation (Blue Relax ↔ Red Contract)", color=subtext_color, fontsize=8.5)
-    cbar.ax.tick_params(colors=subtext_color, labelsize=8)
-
-    writer = imageio.get_writer(out_mp4, fps=fps, codec="libx264", quality=8, macro_block_size=1)
-    try:
-        frame_indices = list(range(n_frames)) + [n_frames - 1] * max(1, fps // 2)
-        for f_idx in frame_indices:
-            for ax, r, coms in zip(axes, rollouts, com_histories):
-                ax.cla()
-                style_3d_axes(ax, (0.0, domain_x), (0.05, 0.55), (0.04, 0.38), ground_y)
-
-                alpha_np = r["alpha"]
-                bone_np = r["bone"]
-                fx = r["frames_x"][f_idx]
-                fact = r["frames_act"][f_idx]
-                t_now = r["frames_t"][f_idx]
-
-                # Filter solid particles for clean, fast 3D rendering
-                solid = alpha_np >= 0.25
-                pts = fx[solid]
-                rgba = compute_particle_rgba_3d(alpha_np[solid], bone_np[solid], fact[solid], a_max=a_max)
-                sizes = 8.0 + 12.0 * alpha_np[solid]
-
-                # Ground shadow
-                ax.scatter(pts[:, 0], pts[:, 2], np.full(len(pts), ground_y + 0.001), c="#020617", alpha=0.22, s=sizes * 0.7, depthshade=False)
-                # 3D particles (map world x, z, y -> plot X, Y, Z)
-                ax.scatter(pts[:, 0], pts[:, 2], pts[:, 1], c=rgba, s=sizes, edgecolors="none", depthshade=True)
-
-                # Start reference line on ground
-                x0_c = float(coms[0, 0])
-                ax.plot([x0_c, x0_c], [0.05, 0.55], [ground_y, ground_y], color="#64748b", linestyle="--", linewidth=1.0)
-
-                # CoM trajectory + marker
-                c_seg = coms[: f_idx + 1]
-                ax.plot(c_seg[:, 0], c_seg[:, 2], c_seg[:, 1], color=com_color, linestyle="--", linewidth=1.5)
-                ax.scatter([coms[f_idx, 0]], [coms[f_idx, 2]], [coms[f_idx, 1]], color=com_color, s=24, edgecolors="#0b1120")
-
-                dx_now = float(coms[f_idx, 0] - coms[0, 0])
-                vx_now = dx_now / max(t_now, 1e-6) if t_now > 1e-5 else 0.0
-                ax.set_title(
-                    f"{r['label']}  |  t={t_now:.2f}s  |  Δx={dx_now:+.3f}m  |  v_avg={vx_now:+.3f}m/s  |  f={r['freq_hz']:.2f}Hz  |  α={alpha_np.mean():.2f}",
-                    color=text_color,
-                    fontsize=9.5,
-                    fontweight="bold",
-                    pad=0,
-                    loc="left",
-                )
-
-            writer.append_data(fig_to_rgb_array(fig))
-    finally:
-        writer.close()
-        plt.close(fig)
+def draw_cube_wireframe(ax, x0: np.ndarray):
+    """Draw faint wireframe of the full latent embryo cube."""
+    xmin, xmax = float(x0[:, 0].min()), float(x0[:, 0].max())
+    ymin, ymax = float(x0[:, 1].min()), float(x0[:, 1].max())
+    zmin, zmax = float(x0[:, 2].min()), float(x0[:, 2].max())
+    corners = [
+        (xmin, zmin, ymin), (xmax, zmin, ymin), (xmax, zmax, ymin), (xmin, zmax, ymin),
+        (xmin, zmin, ymax), (xmax, zmin, ymax), (xmax, zmax, ymax), (xmin, zmax, ymax),
+    ]
+    edges = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ]
+    for a, b in edges:
+        ax.plot(
+            [corners[a][0], corners[b][0]],
+            [corners[a][1], corners[b][1]],
+            [corners[a][2], corners[b][2]],
+            color="#475569", linestyle=":", linewidth=0.8, alpha=0.6,
+        )
 
 
-def render_morphology_timelapse_3d_mp4(
+def render_evolution_process_mp4(
     snapshots: List[Dict[str, object]],
     x0: np.ndarray,
     ground_y: float,
     out_mp4: str,
     fps: int = 8,
 ):
-    """Render 3D morphology sculpting (left) and 3D learned fiber direction field (right)."""
+    """Render 3D morphology sculpting (left) and learned 3D fiber field (right) over epochs."""
     os.makedirs(os.path.dirname(out_mp4), exist_ok=True)
     bg_color = "#0b1120"
     text_color = "#f1f5f9"
@@ -208,9 +319,9 @@ def render_morphology_timelapse_3d_mp4(
 
     xlim = (float(x0[:, 0].min()) - 0.03, float(x0[:, 0].max()) + 0.03)
     ylim = (ground_y - 0.01, float(x0[:, 1].max()) + 0.04)
-    zlim = (float(x0[:, 2].min()) - 0.04, float(x0[:, 2].max()) + 0.04)
+    zlim = (float(x0[:, 2].min()) - 0.03, float(x0[:, 2].max()) + 0.03)
 
-    fig = plt.figure(figsize=(12.2, 5.4), dpi=110)
+    fig = plt.figure(figsize=(12.2, 5.6), dpi=110)
     fig.patch.set_facecolor(bg_color)
     ax_m = fig.add_subplot(1, 2, 1, projection="3d")
     ax_f = fig.add_subplot(1, 2, 2, projection="3d")
@@ -237,37 +348,35 @@ def render_morphology_timelapse_3d_mp4(
             b_s = bone_np[solid]
             f_s = fiber_np[solid]
 
-            mean_dy = float(np.abs(f_s[:, 1]).mean()) if len(f_s) > 0 else 0.0
             mean_bone = float(b_s.mean()) if len(b_s) > 0 else 0.0
-
-            title_txt.set_text(f"3D Morphology & Fiber Field Sculpting — Epoch {ep}")
+            title_txt.set_text(f"3D Hardware Evolution Process — Epoch {ep}")
             sub_txt.set_text(
-                f"v_x_avg={vx:+.4f} m/s  |  freq={f_hz:.2f} Hz  |  mean(α)={alpha_np.mean():.3f}  |  Solid={int(solid.sum())}/{len(alpha_np)}  |  mean(|d_y|)={mean_dy:.2f}  |  bone={mean_bone:.2f}"
+                f"v_x_avg={vx:+.4f} m/s  |  freq={f_hz:.2f} Hz  |  mean(α)={alpha_np.mean():.3f}  |  Solid={int(solid.sum())}/{len(alpha_np)}  |  bone={mean_bone:.2f}"
             )
 
-            # Left: 3D morphology & bone/muscle
+            # Left: 3D morphology & bone/muscle inside latent cube
             ax_m.cla()
             style_3d_axes(ax_m, xlim, zlim, ylim, ground_y)
-            ax_m.view_init(elev=24, azim=-60)
-            bone_rgb = np.array([0.96, 0.98, 1.0], dtype=np.float32)[None, :]
-            musc_rgb = np.array([0.95, 0.38, 0.26], dtype=np.float32)[None, :]
-            rgb_m = b_s[:, None] * bone_rgb + (1.0 - b_s[:, None]) * musc_rgb
-            op_m = 0.35 + 0.65 * np.clip(a_s, 0.0, 1.0)
-            rgba_m = np.concatenate([rgb_m, op_m[:, None]], axis=-1)
-            ax_m.scatter(pts[:, 0], pts[:, 2], pts[:, 1], c=rgba_m, s=16.0 + 22.0 * a_s, depthshade=True)
-            ax_m.set_title("3D Morphology & Tissue (White=Bone, Coral=Muscle)", color=text_color, fontsize=9.8, pad=4)
+            draw_cube_wireframe(ax_m, x0)
+            if len(pts) > 0:
+                bone_rgb = np.array([0.96, 0.98, 1.0], dtype=np.float32)[None, :]
+                musc_rgb = np.array([0.95, 0.38, 0.26], dtype=np.float32)[None, :]
+                rgb_m = b_s[:, None] * bone_rgb + (1.0 - b_s[:, None]) * musc_rgb
+                op_m = 0.35 + 0.65 * np.clip(a_s, 0.0, 1.0)
+                rgba_m = np.concatenate([rgb_m, op_m[:, None]], axis=-1)
+                ax_m.scatter(pts[:, 0], pts[:, 2], pts[:, 1], c=rgba_m, s=10.0 + 16.0 * a_s, depthshade=True)
+            ax_m.set_title("Morphology & Tissue (White=Bone, Coral=Muscle)", color=text_color, fontsize=9.8, pad=4)
 
-            # Right: 3D muscle fiber direction vectors (subsampled for clarity)
+            # Right: 3D muscle fiber direction vectors (subsampled)
             ax_f.cla()
             style_3d_axes(ax_f, xlim, zlim, ylim, ground_y)
-            ax_f.view_init(elev=24, azim=-60)
+            draw_cube_wireframe(ax_f, x0)
             if len(pts) > 0:
-                stride = max(1, len(pts) // 220)
+                stride = max(1, len(pts) // 240)
                 p_sub = pts[::stride]
                 f_sub = f_s[::stride]
-                tilt_y = np.abs(f_sub[:, 1])  # vertical component magnitude
-                colors = tilt_cmap(np.clip(tilt_y, 0.0, 1.0))
-                ax_f.scatter(p_sub[:, 0], p_sub[:, 2], p_sub[:, 1], c=colors, s=12, alpha=0.85, depthshade=False)
+                colors = tilt_cmap(np.clip(np.abs(f_sub[:, 1]), 0.0, 1.0))
+                ax_f.scatter(p_sub[:, 0], p_sub[:, 2], p_sub[:, 1], c=colors, s=10, alpha=0.85, depthshade=False)
                 ax_f.quiver(
                     p_sub[:, 0], p_sub[:, 2], p_sub[:, 1],
                     f_sub[:, 0], f_sub[:, 2], f_sub[:, 1],
@@ -281,12 +390,8 @@ def render_morphology_timelapse_3d_mp4(
         plt.close(fig)
 
 
-def plot_training_curves_3d(
-    history: Dict[str, List[float]],
-    target_ratio: float,
-    grad_clip: float,
-    out_png: str,
-):
+def plot_training_curves_3d(history: Dict[str, List[float]], out_png: str):
+    """Plot Loss decrease and Velocity increase curves."""
     os.makedirs(os.path.dirname(out_png), exist_ok=True)
     epochs = np.arange(len(history["v_x_avg"]))
 
@@ -296,85 +401,58 @@ def plot_training_curves_3d(
     text_color = "#f1f5f9"
     subtext_color = "#94a3b8"
 
-    fig, axes = plt.subplots(2, 3, figsize=(14.5, 7.6), dpi=125)
+    fig, (ax_loss, ax_vel) = plt.subplots(1, 2, figsize=(12.6, 4.8), dpi=130)
     fig.patch.set_facecolor(bg_color)
-    fig.subplots_adjust(left=0.06, right=0.97, top=0.89, bottom=0.09, hspace=0.35, wspace=0.24)
+    fig.subplots_adjust(left=0.07, right=0.97, top=0.84, bottom=0.14, wspace=0.22)
     fig.suptitle(
-        "3D Differentiable Hardware Evolution — Training Curves (Learnable Fibers + Frequency + Dual Harmonics)",
+        "3D Differentiable Hardware Evolution — Loss & Velocity Curves",
         color=text_color,
         fontsize=13,
         fontweight="bold",
-        y=0.96,
+        y=0.95,
     )
 
-    def style_ax(ax, title, ylabel):
+    for ax, title, ylabel in [
+        (ax_loss, "Total Objective Loss", "Loss"),
+        (ax_vel, "Average Forward Velocity (v_x_avg)", "v_x_avg (m/s)"),
+    ]:
         ax.set_facecolor(panel_color)
         ax.grid(True, color=grid_color, linestyle="--", linewidth=0.7, alpha=0.8)
-        ax.set_title(title, color=text_color, fontsize=10.5, fontweight="bold", pad=7)
-        ax.set_xlabel("Epoch", color=subtext_color, fontsize=9)
-        ax.set_ylabel(ylabel, color=subtext_color, fontsize=9)
+        ax.set_title(title, color=text_color, fontsize=11, fontweight="bold", pad=8)
+        ax.set_xlabel("Epoch", color=subtext_color, fontsize=9.5)
+        ax.set_ylabel(ylabel, color=subtext_color, fontsize=9.5)
         ax.tick_params(colors=subtext_color, labelsize=8.5)
         for spine in ax.spines.values():
             spine.set_color("#334155")
 
-    ax = axes[0, 0]
-    style_ax(ax, "Average Horizontal Velocity (v_x_avg)", "v_x_avg (m/s)")
-    ax.plot(epochs, history["v_x_avg"], color="#38bdf8", linewidth=2.2, label="v_x_avg")
-    ax.axhline(0.0, color="#475569", linestyle=":", linewidth=1.0)
-    ax.legend(facecolor=bg_color, edgecolor="#334155", labelcolor=text_color, fontsize=8.5)
+    ax_loss.plot(epochs, history["loss_total"], color="#f43f5e", linewidth=2.2, label="Total Loss")
+    ax_loss.plot(epochs, history["loss_speed"], color="#fbbf24", linewidth=1.4, linestyle="--", label="-v_x_avg")
+    ax_loss.legend(facecolor=bg_color, edgecolor="#334155", labelcolor=text_color, fontsize=9)
 
-    ax = axes[0, 1]
-    style_ax(ax, "Total Objective Loss", "Loss")
-    ax.plot(epochs, history["loss_total"], color="#f43f5e", linewidth=2.2, label="Total Loss")
-    ax.plot(epochs, history["loss_speed"], color="#fbbf24", linewidth=1.4, linestyle="--", label="-v_x_avg")
-    ax.legend(facecolor=bg_color, edgecolor="#334155", labelcolor=text_color, fontsize=8.5)
+    ax_vel.plot(epochs, history["v_x_avg"], color="#38bdf8", linewidth=2.2, label="v_x_avg (m/s)")
+    ax_vel.axhline(0.0, color="#475569", linestyle=":", linewidth=1.0)
+    ax_vel.legend(facecolor=bg_color, edgecolor="#334155", labelcolor=text_color, fontsize=9)
 
-    ax = axes[0, 2]
-    style_ax(ax, "Mean Material Presence mean(α)", "mean(α)")
-    ax.plot(epochs, history["mean_alpha"], color="#34d399", linewidth=2.2, label="mean(α)")
-    ax.axhline(target_ratio, color="#f59e0b", linestyle="--", linewidth=1.3, label=f"Target={target_ratio:.2f}")
-    ax.set_ylim(0.0, 1.0)
-    ax.legend(facecolor=bg_color, edgecolor="#334155", labelcolor=text_color, fontsize=8.5)
-
-    ax = axes[1, 0]
-    style_ax(ax, "Learned Driving Frequency (freq_hz)", "Frequency (Hz)")
-    ax.plot(epochs, history["freq_hz"], color="#f97316", linewidth=2.2, label="freq_hz = ω/(2π)")
-    ax.legend(facecolor=bg_color, edgecolor="#334155", labelcolor=text_color, fontsize=8.5)
-
-    ax = axes[1, 1]
-    style_ax(ax, "3D Fiber Orientation Components", "mean(|d_i|)")
-    ax.plot(epochs, history["fiber_x"], color="#38bdf8", linewidth=1.9, label="|d_x| (forward)")
-    ax.plot(epochs, history["fiber_y"], color="#facc15", linewidth=1.9, label="|d_y| (vertical)")
-    ax.plot(epochs, history["fiber_z"], color="#c084fc", linewidth=1.9, label="|d_z| (lateral)")
-    ax.set_ylim(0.0, 1.05)
-    ax.legend(facecolor=bg_color, edgecolor="#334155", labelcolor=text_color, fontsize=8.2)
-
-    ax = axes[1, 2]
-    style_ax(ax, "Pre-Clip Gradient Norm", "||grad||_2")
-    ax.plot(epochs, history["grad_norm"], color="#a78bfa", linewidth=1.9, label="||grad|| (pre-clip)")
-    ax.axhline(grad_clip, color="#fb7185", linestyle="--", linewidth=1.3, label=f"Clip={grad_clip:.1f}")
-    ax.set_yscale("log")
-    ax.legend(facecolor=bg_color, edgecolor="#334155", labelcolor=text_color, fontsize=8.5)
-
-    fig.savefig(out_png, facecolor=bg_color, dpi=125)
+    fig.savefig(out_png, facecolor=bg_color, dpi=130)
     plt.close(fig)
 
 
 def main():
     parser = argparse.ArgumentParser(description="Train 3D differentiable soft-body locomotion morphology.")
-    parser.add_argument("--epochs", type=int, default=100)
-    parser.add_argument("--n-steps", type=int, default=2000, help="Substeps per training rollout (2000 * 4e-4 = 0.80s)")
-    parser.add_argument("--eval-steps", type=int, default=4000, help="Longer rollout steps for MP4 evaluation (1.60s)")
-    parser.add_argument("--dt", type=float, default=4.0e-4)
-    parser.add_argument("--lr", type=float, default=3.5e-3)
-    parser.add_argument("--freq-lr", type=float, default=2.0e-2)
-    parser.add_argument("--grad-clip", type=float, default=1.0)
-    parser.add_argument("--damping", type=float, default=4.0)
-    parser.add_argument("--target-ratio", type=float, default=0.50)
+    parser.add_argument("--epochs", type=int, default=500)
+    parser.add_argument("--n-steps", type=int, default=2400, help="Substeps per training rollout (2400 * 2.5e-4 = 0.60s)")
+    parser.add_argument("--eval-steps", type=int, default=6000, help="Longer rollout steps for final 3-view MP4 (1.50s)")
+    parser.add_argument("--dt", type=float, default=2.5e-4)
+    parser.add_argument("--cube-edge", type=int, default=16, help="Particles per edge of cubic embryo (16^3 = 4096)")
+    parser.add_argument("--lr", type=float, default=1.5e-3)
+    parser.add_argument("--freq-lr", type=float, default=1.0e-2)
+    parser.add_argument("--grad-clip", type=float, default=0.5)
+    parser.add_argument("--damping", type=float, default=5.0)
+    parser.add_argument("--target-ratio", type=float, default=0.30)
     parser.add_argument("--w-vol", type=float, default=2.5)
     parser.add_argument("--w-bin", type=float, default=0.16)
     parser.add_argument("--w-act", type=float, default=0.003)
-    parser.add_argument("--out-name", type=str, default="exp03_3d_evo")
+    parser.add_argument("--out-name", type=str, default="exp_3d_cube_500ep")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="cuda:0")
     args = parser.parse_args()
@@ -387,12 +465,12 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
 
     cfg = DiffMPMConfig3D(
-        domain_x=1.6,
-        domain_y=0.6,
-        domain_z=0.6,
-        nx=48,
-        ny=18,
-        nz=18,
+        domain_x=3.2,
+        domain_y=0.8,
+        domain_z=0.8,
+        nx=96,
+        ny=24,
+        nz=24,
         dt=args.dt,
         n_steps=args.n_steps,
         gravity_y=-9.8,
@@ -410,6 +488,7 @@ def main():
     x0, uvw_np, vol0 = build_seed_embryo_3d(
         nx=cfg.nx, ny=cfg.ny, nz=cfg.nz,
         domain_x=cfg.domain_x, domain_y=cfg.domain_y, domain_z=cfg.domain_z,
+        cube_edge_particles=args.cube_edge,
     )
     sim = DiffMLSMPM3DSim(cfg, x0, vol0, allocate_tape_states=True)
     uvw_t = torch.tensor(uvw_np, dtype=torch.float32, device=args.device)
@@ -421,7 +500,10 @@ def main():
         alpha_min=0.02,
         E_soft=250.0,
         E_bone=1250.0,
-        init_alpha_bias=0.85,
+        core_alpha_bias=1.1,
+        outer_alpha_bias=-1.8,
+        core_radius=0.55,
+        core_sharpness=8.0,
         init_bone_bias=-0.85,
         freq_min=1.5,
         freq_max=5.5,
@@ -438,29 +520,26 @@ def main():
 
     print("=" * 94)
     print(f"Device       : {args.device} ({wp.get_device(args.device).name})")
-    print(f"3D Embryo    : {sim.n_particles} particles | Grid {cfg.nx}x{cfg.ny}x{cfg.nz} (dx={cfg.dx:.5f})")
+    print(f"3D Cube Seed : {args.cube_edge}^3 = {sim.n_particles} particles | Grid {cfg.nx}x{cfg.ny}x{cfg.nz} (dx={cfg.dx:.5f})")
+    print(f"Domain       : {cfg.domain_x} x {cfg.domain_y} x {cfg.domain_z} m | Ground y={cfg.ground_y}")
     print(f"Simulation   : {cfg.n_steps} substeps x dt={cfg.dt:.1e} = {cfg.duration:.2f} s | Eval = {args.eval_steps * cfg.dt:.2f} s")
-    print(f"Stiffness    : E_soft={model.E_soft:.1f}, E_bone={model.E_bone:.1f}, act_scale={cfg.act_stress_scale:.1f}")
-    print(f"Training     : {args.epochs} epochs | lr={args.lr}, freq_lr={args.freq_lr} | clip={args.grad_clip}")
+    print(f"Training     : {args.epochs} epochs | lr={args.lr}, freq_lr={args.freq_lr} | target_alpha={args.target_ratio}")
     print("=" * 94)
 
-    history = {
+    history: Dict[str, List[float]] = {
         "v_x_avg": [],
         "delta_x": [],
         "loss_total": [],
         "loss_speed": [],
         "mean_alpha": [],
         "freq_hz": [],
-        "fiber_x": [],
-        "fiber_y": [],
-        "fiber_z": [],
         "grad_norm": [],
     }
 
-    mid_epoch = args.epochs // 2
     saved_traits: Dict[str, Dict[str, object]] = {}
     best_vx = -1e9
     timelapse_snapshots: List[Dict[str, object]] = []
+    snap_interval = max(1, args.epochs // 60)
 
     nan_count = 0
     clip_count = 0
@@ -524,16 +603,14 @@ def main():
             }
 
         if epoch == 0:
-            saved_traits["epoch0"] = make_pack("Epoch 0 (3D Seed Embryo)")
-        elif epoch == mid_epoch:
-            saved_traits["mid"] = make_pack(f"Epoch {mid_epoch} (Mid 3D Evolution)")
+            saved_traits["epoch0"] = make_pack("Epoch 0 (Seed Cube)")
         if epoch >= 10 and vx_val > best_vx:
             best_vx = vx_val
-            saved_traits["best"] = make_pack(f"Epoch {epoch} (Best 3D Evolved)")
+            saved_traits["best"] = make_pack(f"Epoch {epoch} (Best Evolved)")
         if epoch == args.epochs:
-            saved_traits["final"] = make_pack(f"Epoch {args.epochs} (Final 3D Evolved)")
+            saved_traits["final"] = make_pack(f"Epoch {args.epochs} (Final Evolved)")
 
-        if epoch % max(2, args.epochs // 40) == 0 or epoch == args.epochs:
+        if epoch % snap_interval == 0 or epoch == args.epochs:
             timelapse_snapshots.append(
                 {
                     "epoch": epoch,
@@ -551,12 +628,13 @@ def main():
             if not grads_ok:
                 nan_count += 1
                 optimizer.zero_grad()
-                # Rollback to last good weights and shrink lr to escape unstable region
                 model.load_state_dict(last_good_state)
-                for pg in optimizer.param_groups:
+                optimizer.state.clear()
+                for idx_pg, pg in enumerate(optimizer.param_groups):
                     pg["lr"] *= 0.6
+                    scheduler.base_lrs[idx_pg] *= 0.6
                 grad_norm_val = history["grad_norm"][-1] if history["grad_norm"] else 1.0
-                print(f"[WARN] Non-finite gradient at epoch {epoch}! Rolled back & reduced lr.")
+                print(f"[WARN] Non-finite gradient at epoch {epoch}! Rolled back, cleared momentum & reduced lr.")
             else:
                 last_good_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
                 gn = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip)
@@ -569,19 +647,12 @@ def main():
             grad_norm_val = history["grad_norm"][-1] if history["grad_norm"] else 0.0
 
         solid = alpha_np >= 0.25
-        fx_m = float(np.abs(fiber_np[solid, 0]).mean()) if np.any(solid) else 0.0
-        fy_m = float(np.abs(fiber_np[solid, 1]).mean()) if np.any(solid) else 0.0
-        fz_m = float(np.abs(fiber_np[solid, 2]).mean()) if np.any(solid) else 0.0
-
         history["v_x_avg"].append(vx_val)
         history["delta_x"].append(dx_val)
         history["loss_total"].append(float(loss.item()))
         history["loss_speed"].append(float(loss_speed.item()))
         history["mean_alpha"].append(float(alpha_np.mean()))
         history["freq_hz"].append(freq_val)
-        history["fiber_x"].append(fx_m)
-        history["fiber_y"].append(fy_m)
-        history["fiber_z"].append(fz_m)
         history["grad_norm"].append(grad_norm_val)
 
         ep_time = time.perf_counter() - t_ep
@@ -589,20 +660,20 @@ def main():
             bone_m = float(bone_np[solid].mean()) if np.any(solid) else 0.0
             print(
                 f"Ep {epoch:3d}/{args.epochs} | v_x={vx_val:+.4f} m/s | Δx={dx_val:+.4f} m | f={freq_val:.2f} Hz "
-                f"| α={alpha_np.mean():.3f} (sol={solid.mean():.2f}, bone={bone_m:.2f}) "
-                f"| |d|=({fx_m:.2f},{fy_m:.2f},{fz_m:.2f}) | ||g||={grad_norm_val:.2f} | {ep_time:.2f}s"
+                f"| loss={loss.item():+.4f} | α={alpha_np.mean():.3f} (sol={solid.mean():.2f}, bone={bone_m:.2f}) "
+                f"| ||g||={grad_norm_val:.2f} | {ep_time:.2f}s"
             )
 
     train_elapsed = time.perf_counter() - t_train_start
     print("=" * 94)
     print(f"3D Training completed in {train_elapsed:.1f} s | NaNs={nan_count} | Grad clips={clip_count}/{args.epochs}")
 
-    # 1) Save training_curves_3d.png
-    out_png = os.path.join(out_dir, "training_curves_3d.png")
-    plot_training_curves_3d(history, args.target_ratio, args.grad_clip, out_png)
+    # 1) Loss & velocity curves
+    out_png = os.path.join(out_dir, "training_curves.png")
+    plot_training_curves_3d(history, out_png)
     print(f"Saved: {out_png}")
 
-    # 2) Long-horizon evaluation & render evolution_comparison_3d.mp4
+    # 2) Final evolved motion (Front / Left / Top 3-view MP4)
     t_vis = time.perf_counter()
     eval_steps = args.eval_steps if args.eval_steps > 0 else cfg.n_steps
     eval_cfg = DiffMPMConfig3D(
@@ -629,42 +700,41 @@ def main():
     n_vis_frames = int(round(90 * (eval_steps / float(cfg.n_steps))))
 
     final_key = "best" if ("best" in saved_traits and saved_traits["best"]["v_x_avg"] > saved_traits["final"]["v_x_avg"] * 1.05) else "final"
-    rollouts = []
-    for key in ["epoch0", "mid", final_key]:
-        tr = saved_traits[key]
-        rec = eval_sim.rollout_record(
-            tr["alpha"], tr["E"], tr["bone"], tr["fiber_dir"],
-            tr["c1"], tr["s1"], tr["c2"], tr["s2"], tr["omega"],
-            n_frames=n_vis_frames,
-        )
-        rec.update(tr)
-        eval_dx = float(compute_weighted_com_3d(rec["x_final"], tr["alpha"])[0] - compute_weighted_com_3d(x0, tr["alpha"])[0])
-        rec["eval_delta_x"] = eval_dx
-        rec["eval_v_x_avg"] = eval_dx / eval_cfg.duration
-        rollouts.append(rec)
+    tr_final = saved_traits[final_key]
+    rec_final = eval_sim.rollout_record(
+        tr_final["alpha"], tr_final["E"], tr_final["bone"], tr_final["fiber_dir"],
+        tr_final["c1"], tr_final["s1"], tr_final["c2"], tr_final["s2"], tr_final["omega"],
+        n_frames=n_vis_frames,
+    )
+    rec_final.update(tr_final)
+    eval_dx = float(compute_weighted_com_3d(rec_final["x_final"], tr_final["alpha"])[0] - compute_weighted_com_3d(x0, tr_final["alpha"])[0])
+    rec_final["eval_delta_x"] = eval_dx
+    rec_final["eval_v_x_avg"] = eval_dx / eval_cfg.duration
 
-    out_cmp_mp4 = os.path.join(out_dir, "evolution_comparison_3d.mp4")
-    render_evolution_comparison_3d_mp4(
-        rollouts=rollouts,
+    out_3view_mp4 = os.path.join(out_dir, "final_motion_3views.mp4")
+    render_final_motion_3views_mp4(
+        rollout=rec_final,
         ground_y=cfg.ground_y,
         domain_x=cfg.domain_x,
+        domain_y=cfg.domain_y,
+        domain_z=cfg.domain_z,
         a_max=cfg.A_max,
-        out_mp4=out_cmp_mp4,
+        out_mp4=out_3view_mp4,
         fps=30,
     )
-    print(f"Saved: {out_cmp_mp4} ({os.path.getsize(out_cmp_mp4) / 1024:.1f} KB)")
+    print(f"Saved: {out_3view_mp4} ({os.path.getsize(out_3view_mp4) / 1024:.1f} KB)")
 
-    # 3) Render morphology_timelapse_3d.mp4
-    out_tl_mp4 = os.path.join(out_dir, "morphology_timelapse_3d.mp4")
-    render_morphology_timelapse_3d_mp4(
+    # 3) Evolution process timelapse MP4
+    out_evo_mp4 = os.path.join(out_dir, "evolution_process.mp4")
+    render_evolution_process_mp4(
         snapshots=timelapse_snapshots,
         x0=x0,
         ground_y=cfg.ground_y,
-        out_mp4=out_tl_mp4,
+        out_mp4=out_evo_mp4,
         fps=8,
     )
-    print(f"Saved: {out_tl_mp4} ({os.path.getsize(out_tl_mp4) / 1024:.1f} KB)")
-    print(f"3D Visualization elapsed: {time.perf_counter() - t_vis:.1f} s")
+    print(f"Saved: {out_evo_mp4} ({os.path.getsize(out_evo_mp4) / 1024:.1f} KB)")
+    print(f"Visualization elapsed: {time.perf_counter() - t_vis:.1f} s")
 
     ep0 = saved_traits["epoch0"]
     best = saved_traits.get("best", saved_traits["final"])
@@ -674,13 +744,14 @@ def main():
         "nan_count": nan_count,
         "clip_count": clip_count,
         "epochs": args.epochs,
-        "train_duration_s": round(cfg.duration, 3),
-        "eval_duration_s": round(eval_cfg.duration, 3),
+        "particles": int(sim.n_particles),
+        "grid": [cfg.nx, cfg.ny, cfg.nz],
+        "domain": [cfg.domain_x, cfg.domain_y, cfg.domain_z],
         "epoch0": {
             "delta_x": round(ep0["delta_x"], 5),
             "v_x_avg": round(ep0["v_x_avg"], 5),
             "mean_alpha": round(float(ep0["alpha"].mean()), 4),
-            "freq_hz": round(ep0["freq_hz"], 3),
+            "solid_count": int((ep0["alpha"] >= 0.25).sum()),
         },
         "best": {
             "epoch": int(best["epoch"]),
@@ -688,26 +759,21 @@ def main():
             "v_x_avg": round(best["v_x_avg"], 5),
             "mean_alpha": round(float(best["alpha"].mean()), 4),
             "solid_count": int((best["alpha"] >= 0.25).sum()),
-            "total_particles": int(sim.n_particles),
-            "mean_bone_solid": round(float(best["bone"][best["alpha"] >= 0.25].mean()), 4),
             "freq_hz": round(best["freq_hz"], 3),
-            "fiber_abs_mean": [
-                round(float(np.abs(best["fiber_dir"][best["alpha"] >= 0.25, i]).mean()), 3)
-                for i in range(3)
-            ],
         },
         "final": {
             "delta_x": round(fin["delta_x"], 5),
             "v_x_avg": round(fin["v_x_avg"], 5),
             "mean_alpha": round(float(fin["alpha"].mean()), 4),
+            "solid_count": int((fin["alpha"] >= 0.25).sum()),
             "freq_hz": round(fin["freq_hz"], 3),
         },
         "eval_long_rollout": {
-            "label": rollouts[-1]["label"],
-            "eval_delta_x": round(float(rollouts[-1]["eval_delta_x"]), 5),
-            "eval_v_x_avg": round(float(rollouts[-1]["eval_v_x_avg"]), 5),
+            "label": rec_final["label"],
+            "eval_delta_x": round(eval_dx, 5),
+            "eval_v_x_avg": round(rec_final["eval_v_x_avg"], 5),
         },
-        "outputs": [out_cmp_mp4, out_tl_mp4, out_png],
+        "outputs": [out_3view_mp4, out_evo_mp4, out_png],
     }
     print("SUMMARY_JSON:", json.dumps(summary, ensure_ascii=False))
 
