@@ -16,6 +16,8 @@ import os
 import sys
 import time
 import json
+import signal
+import pickle
 import argparse
 from typing import Dict, List
 import numpy as np
@@ -29,6 +31,7 @@ from matplotlib.colors import Normalize
 from matplotlib.gridspec import GridSpec
 from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
 import imageio.v2 as imageio
+from scipy.ndimage import label as cc_label
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 RUN_DIR = os.path.dirname(SCRIPT_DIR)
@@ -36,12 +39,27 @@ if RUN_DIR not in sys.path:
     sys.path.insert(0, RUN_DIR)
 
 from models.morph_field_3d import build_seed_embryo_3d, NeuralMorphologyField3D
-from sim.diff_mpm3d import DiffMPMConfig3D, DiffMLSMPM3DSim, run_diff_mpm3d
+from sim.diff_mpm3d import DiffMPMConfig3D, DiffMLSMPM3DSim, run_diff_mpm3d, run_diff_mpm3d_chunked
 
 
 def compute_weighted_com_3d(x: np.ndarray, alpha: np.ndarray) -> np.ndarray:
     w = alpha[:, None]
     return (np.sum(w * x, axis=0) / (np.sum(alpha) + 1e-8)).astype(np.float32)
+
+
+def keep_largest_component_3d(alpha_np: np.ndarray, cube_edge: int, thresh: float = 0.25, alpha_min: float = 0.02):
+    """Suppress isolated floating voxels outside the largest 6-connected solid component."""
+    mask = (alpha_np >= thresh).reshape(cube_edge, cube_edge, cube_edge)
+    labeled, n_comp = cc_label(mask)
+    if n_comp <= 1:
+        return alpha_np.copy(), 0
+    counts = np.bincount(labeled.ravel())
+    counts[0] = 0
+    largest_id = int(np.argmax(counts))
+    disconnected = (labeled > 0) & (labeled != largest_id)
+    cleaned = alpha_np.copy()
+    cleaned[disconnected.ravel()] = alpha_min
+    return cleaned, int(disconnected.sum())
 
 
 def fig_to_rgb_array(fig) -> np.ndarray:
@@ -109,6 +127,9 @@ def render_final_motion_3views_mp4(
 
     coms = np.array([compute_weighted_com_3d(fx, alpha_np) for fx in frames_x], dtype=np.float32)
     x0_c = float(coms[0, 0])
+    max_x_reach = float(max(fx[solid, 0].max() for fx in frames_x)) if np.any(solid) else domain_x
+    view_span_x = max(3.2, domain_x)
+    follow_cam = max_x_reach > (view_span_x - 0.15)
     y_max_view = min(domain_y, max(0.55, float(max(fx[solid, 1].max() for fx in frames_x if np.any(solid)) + 0.10)))
 
     fig = plt.figure(figsize=(14.8, 7.6), dpi=110)
@@ -125,7 +146,7 @@ def render_final_motion_3views_mp4(
     def setup_axes():
         # Front View (X-Y)
         ax_front.set_facecolor(panel_color)
-        ax_front.set_xlim(0.0, domain_x)
+        ax_front.set_xlim(0.0, view_span_x)
         ax_front.set_ylim(0.0, y_max_view)
         ax_front.set_aspect("equal", adjustable="box")
         ax_front.set_title("Front View (X-Y)", color=text_color, fontsize=10.5, fontweight="bold", loc="left", pad=5)
@@ -141,7 +162,7 @@ def render_final_motion_3views_mp4(
 
         # Top View (X-Z)
         ax_top.set_facecolor(panel_color)
-        ax_top.set_xlim(0.0, domain_x)
+        ax_top.set_xlim(0.0, view_span_x)
         ax_top.set_ylim(0.0, domain_z)
         ax_top.set_aspect("equal", adjustable="box")
         ax_top.set_title("Top View (X-Z)", color=text_color, fontsize=10.5, fontweight="bold", loc="left", pad=5)
@@ -235,6 +256,11 @@ def render_final_motion_3views_mp4(
             dot_front.set_offsets([[coms[f_idx, 0], coms[f_idx, 1]]])
             dot_top.set_offsets([[coms[f_idx, 0], coms[f_idx, 2]]])
             dot_left.set_offsets([[coms[f_idx, 2], coms[f_idx, 1]]])
+
+            if follow_cam:
+                x_lo = max(0.0, float(coms[f_idx, 0]) - 0.90)
+                ax_front.set_xlim(x_lo, x_lo + view_span_x)
+                ax_top.set_xlim(x_lo, x_lo + view_span_x)
 
             dx_now = float(coms[f_idx, 0] - coms[0, 0])
             vx_now = dx_now / max(t_now, 1e-6) if t_now > 1e-5 else 0.0
@@ -452,7 +478,17 @@ def main():
     parser.add_argument("--w-vol", type=float, default=2.5)
     parser.add_argument("--w-bin", type=float, default=0.16)
     parser.add_argument("--w-act", type=float, default=0.003)
+    parser.add_argument("--w-coh", type=float, default=8.0, help="Anti-detachment cohesion penalty weight")
+    parser.add_argument("--coh-tol", type=float, default=0.08, help="Free stretch margin (m) before cohesion penalty")
+    parser.add_argument("--w-tv", type=float, default=0.08, help="3D morphology spatial smoothness (TV) weight")
+    parser.add_argument("--act-stress-scale", type=float, default=100.0, help="Peak active contraction stress")
+    parser.add_argument("--chunk-steps", type=int, default=0, help="Chunk size for gradient-checkpointed long rollouts (0=single tape)")
+    parser.add_argument("--carry-decay", type=float, default=0.5, help="Adjoint decay across chunk boundaries in chunked BPTT")
+    parser.add_argument("--periodic-x", action="store_true", help="Enable infinite periodic-X runway")
+    parser.add_argument("--w-vel", type=float, default=1.0, help="Weight on average/segment forward velocity in loss")
+    parser.add_argument("--w-dist", type=float, default=0.0, help="Weight on total forward distance delta_x(T) in loss")
     parser.add_argument("--out-name", type=str, default="exp_3d_cube_500ep")
+    parser.add_argument("--resume", type=str, default="", help="Path to checkpoint_latest.pkl to resume training")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="cuda:0")
     args = parser.parse_args()
@@ -464,11 +500,18 @@ def main():
     out_dir = os.path.join(RUN_DIR, "outputs", args.out_name)
     os.makedirs(out_dir, exist_ok=True)
 
+    use_periodic_x = bool(args.periodic_x) or (args.n_steps * args.dt > 2.0)
+    use_chunked = (args.chunk_steps > 0) or (args.n_steps > 4000)
+    chunk_steps = args.chunk_steps if args.chunk_steps > 0 else (4000 if use_chunked else args.n_steps)
+    # Periodic-X uses nx=48 (domain_x=1.6m tile = 6x robot width) with identical dx=1/30 for 2x less VRAM & faster grid ops
+    nx_grid = 48 if use_periodic_x else 96
+    dom_x = 1.6 if use_periodic_x else 3.2
+
     cfg = DiffMPMConfig3D(
-        domain_x=3.2,
+        domain_x=dom_x,
         domain_y=0.8,
         domain_z=0.8,
-        nx=96,
+        nx=nx_grid,
         ny=24,
         nz=24,
         dt=args.dt,
@@ -480,8 +523,9 @@ def main():
         ground_friction=1.5,
         damping=args.damping,
         A_max=1.0,
-        act_stress_scale=135.0,
+        act_stress_scale=args.act_stress_scale,
         ramp_time=0.05,
+        periodic_x=use_periodic_x,
         device=args.device,
     )
 
@@ -490,9 +534,17 @@ def main():
         domain_x=cfg.domain_x, domain_y=cfg.domain_y, domain_z=cfg.domain_z,
         cube_edge_particles=args.cube_edge,
     )
-    sim = DiffMLSMPM3DSim(cfg, x0, vol0, allocate_tape_states=True)
+    sim = DiffMLSMPM3DSim(
+        cfg, x0, vol0,
+        allocate_tape_states=True,
+        max_tape_steps=(chunk_steps if use_chunked else cfg.n_steps),
+    )
     uvw_t = torch.tensor(uvw_np, dtype=torch.float32, device=args.device)
-    x0_x_t = torch.tensor(x0[:, 0], dtype=torch.float32, device=args.device)
+    x0_t = torch.tensor(x0, dtype=torch.float32, device=args.device)
+    x0_x_t = x0_t[:, 0]
+    x0_center_t = x0_t.mean(dim=0, keepdim=True)
+    r0_t = torch.linalg.norm(x0_t - x0_center_t, dim=-1)
+    detach_thresh = float(r0_t.max().item()) + 0.15
 
     model = NeuralMorphologyField3D(
         num_freqs=3,
@@ -543,32 +595,106 @@ def main():
 
     nan_count = 0
     clip_count = 0
-    last_good_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    good_checkpoints = [{k: v.detach().clone() for k, v in model.state_dict().items()}]
+    consec_nan = 0
+    min_lr_floor = args.lr * 0.10
+    min_freq_lr_floor = args.freq_lr * 0.10
     t_train_start = time.perf_counter()
 
-    for epoch in range(args.epochs + 1):
+    stop_requested = {"flag": False, "sig": None}
+
+    def _handle_stop(signum, _frame):
+        stop_requested["flag"] = True
+        stop_requested["sig"] = signum
+        print(f"\n[INFO] Received signal {signum}; finishing current epoch and rendering outputs...", flush=True)
+
+    signal.signal(signal.SIGINT, _handle_stop)
+    signal.signal(signal.SIGTERM, _handle_stop)
+
+    start_epoch = 0
+    if args.resume and os.path.isfile(args.resume):
+        ck = pickle.load(open(args.resume, "rb"))
+        if "model_state_dict" in ck:
+            model.load_state_dict(ck["model_state_dict"])
+            if "optimizer_state_dict" in ck:
+                optimizer.load_state_dict(ck["optimizer_state_dict"])
+            if "scheduler_state_dict" in ck:
+                scheduler.load_state_dict(ck["scheduler_state_dict"])
+            start_epoch = int(ck.get("epoch", 0)) + 1
+            history = ck.get("history", history)
+            saved_traits = ck.get("saved_traits", saved_traits)
+            timelapse_snapshots = ck.get("timelapse_snapshots", timelapse_snapshots)
+            nan_count = int(ck.get("nan_count", 0))
+            clip_count = int(ck.get("clip_count", 0))
+            if "best" in saved_traits:
+                best_vx = float(saved_traits["best"]["v_x_avg"])
+            good_checkpoints = [{k: v.detach().clone() for k, v in model.state_dict().items()}]
+            print(f"[INFO] Resumed from {args.resume} at epoch {start_epoch} (best_vx={best_vx:+.4f})", flush=True)
+
+    stopped_early = False
+    last_epoch = start_epoch
+    for epoch in range(start_epoch, args.epochs + 1):
+        last_epoch = epoch
         t_ep = time.perf_counter()
         optimizer.zero_grad()
 
         alpha, bone, E, fiber_dir, c1, s1, c2, s2, omega, freq_hz = model(uvw_t)
-        x_T = run_diff_mpm3d(alpha, E, bone, fiber_dir, c1, s1, c2, s2, omega, sim)
-
         denom = alpha.sum() + 1e-8
-        delta_com_x = (alpha * (x_T[:, 0] - x0_x_t)).sum() / denom
-        v_x_avg = delta_com_x / cfg.duration
+        com_x_0 = (alpha * x0_x_t).sum() / denom
 
-        loss_speed = -v_x_avg
+        if use_chunked:
+            x_ckpts = run_diff_mpm3d_chunked(
+                alpha, E, bone, fiber_dir, c1, s1, c2, s2, omega, sim,
+                chunk_steps=chunk_steps, carry_decay=args.carry_decay,
+            )
+            x_T = x_ckpts[-1]
+            com_x_ckpts = (alpha[None, :] * x_ckpts[:, :, 0]).sum(dim=-1) / denom
+            com_x_prev = torch.cat([com_x_0.unsqueeze(0), com_x_ckpts[:-1]], dim=0)
+            seg_dt = cfg.duration / float(x_ckpts.shape[0])
+            v_segs = (com_x_ckpts - com_x_prev) / seg_dt
+            delta_com_x = com_x_ckpts[-1] - com_x_0
+            v_x_avg = delta_com_x / cfg.duration
+            # Multi-checkpoint cohesion loss across every 1s checkpoint (prevents landing tear)
+            com_ckpts = (alpha[None, :, None] * x_ckpts).sum(dim=1, keepdim=True) / denom
+            r_ckpts = torch.sqrt(((x_ckpts - com_ckpts) ** 2).sum(dim=-1) + 1e-8)
+            excess = torch.relu(r_ckpts - r0_t[None, :] - args.coh_tol)
+            loss_coh = args.w_coh * ((alpha[None, :] * (excess ** 2)).sum(dim=-1) / denom).mean()
+            loss_speed = -args.w_vel * v_segs.mean() - args.w_dist * delta_com_x
+        else:
+            x_T = run_diff_mpm3d(alpha, E, bone, fiber_dir, c1, s1, c2, s2, omega, sim)
+            x_ckpts = x_T.unsqueeze(0)
+            delta_com_x = (alpha * (x_T[:, 0] - x0_x_t)).sum() / denom
+            v_x_avg = delta_com_x / cfg.duration
+            com_T = (alpha[:, None] * x_T).sum(dim=0, keepdim=True) / denom
+            r_T = torch.sqrt(((x_T - com_T) ** 2).sum(dim=-1) + 1e-8)
+            excess = torch.relu(r_T - r0_t - args.coh_tol)
+            loss_coh = args.w_coh * ((alpha * (excess ** 2)).sum() / denom)
+            loss_speed = -args.w_vel * v_x_avg - args.w_dist * delta_com_x
+
+        # 3D spatial smoothness (TV) on alpha cube to prevent isolated floating voxels
+        k_edge = args.cube_edge
+        a_grid = alpha.view(k_edge, k_edge, k_edge)
+        loss_tv = args.w_tv * (
+            (a_grid[1:, :, :] - a_grid[:-1, :, :]).pow(2).mean()
+            + (a_grid[:, 1:, :] - a_grid[:, :-1, :]).pow(2).mean()
+            + (a_grid[:, :, 1:] - a_grid[:, :, :-1]).pow(2).mean()
+        )
         loss_vol = args.w_vol * (alpha.mean() - args.target_ratio) ** 2
         bin_start = int(0.18 * args.epochs)
         bin_span = max(1, int(0.55 * args.epochs))
         bin_ramp = min(1.0, max(0.0, (epoch - bin_start) / float(bin_span)))
         loss_bin = (args.w_bin * bin_ramp) * (alpha * (1.0 - alpha)).mean()
         loss_act = args.w_act * (alpha * (c1 * c1 + s1 * s1 + c2 * c2 + s2 * s2)).mean()
-        loss = loss_speed + loss_vol + loss_bin + loss_act
+        loss = loss_speed + loss_vol + loss_bin + loss_act + loss_coh + loss_tv
 
         if not (bool(torch.isfinite(loss).item()) and bool(torch.isfinite(x_T).all().item())):
             nan_count += 1
-            print(f"[WARN] Non-finite forward at epoch {epoch}! Skipping.")
+            consec_nan += 1
+            rollback_idx = -2 if (consec_nan >= 2 and len(good_checkpoints) >= 2) else -1
+            model.load_state_dict(good_checkpoints[rollback_idx])
+            optimizer.zero_grad()
+            optimizer.state.clear()
+            print(f"[WARN] Non-finite forward at epoch {epoch}! Rolled back.")
             continue
 
         alpha_np = alpha.detach().cpu().numpy().copy()
@@ -583,6 +709,18 @@ def main():
         freq_val = float(freq_hz.item())
         vx_val = float(v_x_avg.item())
         dx_val = float(delta_com_x.item())
+
+        # Physical sanity telemetry (detach count across all checkpoints & final speed)
+        solid = alpha_np >= 0.25
+        x_ckpts_np = x_ckpts.detach().cpu().numpy()
+        v_T_np = sim.last_v_np if use_chunked else sim.states[-1].v.numpy()
+        max_speed = float(np.linalg.norm(v_T_np, axis=1).max())
+        detached_cnt = 0
+        if np.any(solid):
+            for ck_x in x_ckpts_np:
+                com_sol = compute_weighted_com_3d(ck_x[solid], alpha_np[solid])
+                dist_sol = np.linalg.norm(ck_x[solid] - com_sol[None, :], axis=1)
+                detached_cnt = max(detached_cnt, int((dist_sol > detach_thresh).sum()))
 
         def make_pack(label: str):
             return {
@@ -602,9 +740,44 @@ def main():
                 "delta_x": dx_val,
             }
 
+        grads_ok = True
+        if epoch < args.epochs:
+            loss.backward()
+            grads_ok = all((p.grad is None) or bool(torch.isfinite(p.grad).all().item()) for p in model.parameters())
+            if not grads_ok:
+                nan_count += 1
+                consec_nan += 1
+                optimizer.zero_grad()
+                rollback_idx = -2 if (consec_nan >= 2 and len(good_checkpoints) >= 2) else -1
+                model.load_state_dict(good_checkpoints[rollback_idx])
+                optimizer.state.clear()
+                floors = [min_lr_floor, min_freq_lr_floor]
+                for idx_pg, pg in enumerate(optimizer.param_groups):
+                    pg["lr"] = max(floors[idx_pg], pg["lr"] * 0.8)
+                    scheduler.base_lrs[idx_pg] = max(floors[idx_pg], scheduler.base_lrs[idx_pg] * 0.8)
+                scheduler.eta_min = max(min_lr_floor * 0.5, scheduler.eta_min * 0.8)
+                grad_norm_val = history["grad_norm"][-1] if history["grad_norm"] else 1.0
+                print(f"[WARN] Non-finite gradient at epoch {epoch}! Rolled back (depth={-rollback_idx}) & damped lr.")
+            else:
+                consec_nan = 0
+                gn = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip)
+                grad_norm_val = float(gn.item())
+                if grad_norm_val < 50.0 and detached_cnt == 0 and max_speed < 25.0:
+                    good_checkpoints.append({k: v.detach().clone() for k, v in model.state_dict().items()})
+                    if len(good_checkpoints) > 3:
+                        good_checkpoints.pop(0)
+                if grad_norm_val > args.grad_clip:
+                    clip_count += 1
+                optimizer.step()
+                scheduler.step()
+        else:
+            grad_norm_val = history["grad_norm"][-1] if history["grad_norm"] else 0.0
+
+        # Gate best-model saving strictly on finite gradients & physically intact rollout
+        physically_intact = grads_ok and (detached_cnt == 0) and (max_speed < 25.0)
         if epoch == 0:
             saved_traits["epoch0"] = make_pack("Epoch 0 (Seed Cube)")
-        if epoch >= 10 and vx_val > best_vx:
+        if epoch >= 10 and physically_intact and vx_val > best_vx:
             best_vx = vx_val
             saved_traits["best"] = make_pack(f"Epoch {epoch} (Best Evolved)")
         if epoch == args.epochs:
@@ -622,31 +795,6 @@ def main():
                 }
             )
 
-        if epoch < args.epochs:
-            loss.backward()
-            grads_ok = all((p.grad is None) or bool(torch.isfinite(p.grad).all().item()) for p in model.parameters())
-            if not grads_ok:
-                nan_count += 1
-                optimizer.zero_grad()
-                model.load_state_dict(last_good_state)
-                optimizer.state.clear()
-                for idx_pg, pg in enumerate(optimizer.param_groups):
-                    pg["lr"] *= 0.6
-                    scheduler.base_lrs[idx_pg] *= 0.6
-                grad_norm_val = history["grad_norm"][-1] if history["grad_norm"] else 1.0
-                print(f"[WARN] Non-finite gradient at epoch {epoch}! Rolled back, cleared momentum & reduced lr.")
-            else:
-                last_good_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
-                gn = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip)
-                grad_norm_val = float(gn.item())
-                if grad_norm_val > args.grad_clip:
-                    clip_count += 1
-                optimizer.step()
-                scheduler.step()
-        else:
-            grad_norm_val = history["grad_norm"][-1] if history["grad_norm"] else 0.0
-
-        solid = alpha_np >= 0.25
         history["v_x_avg"].append(vx_val)
         history["delta_x"].append(dx_val)
         history["loss_total"].append(float(loss.item()))
@@ -656,13 +804,83 @@ def main():
         history["grad_norm"].append(grad_norm_val)
 
         ep_time = time.perf_counter() - t_ep
-        if epoch % 10 == 0 or epoch == args.epochs:
+        if epoch % 10 == 0 or epoch == args.epochs or stop_requested["flag"]:
             bone_m = float(bone_np[solid].mean()) if np.any(solid) else 0.0
             print(
                 f"Ep {epoch:3d}/{args.epochs} | v_x={vx_val:+.4f} m/s | Δx={dx_val:+.4f} m | f={freq_val:.2f} Hz "
-                f"| loss={loss.item():+.4f} | α={alpha_np.mean():.3f} (sol={solid.mean():.2f}, bone={bone_m:.2f}) "
+                f"| loss={loss.item():+.4f} (coh={loss_coh.item():.4f}) | α={alpha_np.mean():.3f} "
+                f"(sol={solid.mean():.2f}, bone={bone_m:.2f}) | det={detached_cnt} | vmax={max_speed:.2f} "
                 f"| ||g||={grad_norm_val:.2f} | {ep_time:.2f}s"
             )
+
+        if epoch > 0 and epoch % 100 == 0 and not stop_requested["flag"]:
+            ckpt_tmp = os.path.join(out_dir, "checkpoint_latest.pkl.tmp")
+            ckpt_dst = os.path.join(out_dir, "checkpoint_latest.pkl")
+            with open(ckpt_tmp, "wb") as fp:
+                pickle.dump(
+                    {
+                        "epoch": epoch,
+                        "model_state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                        "optimizer_state_dict": optimizer.state_dict(),
+                        "scheduler_state_dict": scheduler.state_dict(),
+                        "saved_traits": saved_traits,
+                        "latest": make_pack(f"Epoch {epoch} (Checkpoint)"),
+                        "history": history,
+                        "timelapse_snapshots": timelapse_snapshots,
+                        "x0": x0,
+                        "vol0": vol0,
+                        "cfg": cfg,
+                        "args": dict(vars(args)),
+                        "nan_count": nan_count,
+                        "clip_count": clip_count,
+                        "train_elapsed": time.perf_counter() - t_train_start,
+                    },
+                    fp,
+                    protocol=pickle.HIGHEST_PROTOCOL,
+                )
+            os.replace(ckpt_tmp, ckpt_dst)
+
+        if stop_requested["flag"]:
+            stopped_early = True
+            saved_traits["final"] = make_pack(f"Epoch {epoch} (Stopped Evolved)")
+            if not timelapse_snapshots or timelapse_snapshots[-1]["epoch"] != epoch:
+                timelapse_snapshots.append(
+                    {
+                        "epoch": epoch,
+                        "alpha": alpha_np,
+                        "bone": bone_np,
+                        "fiber_dir": fiber_np,
+                        "v_x_avg": vx_val,
+                        "freq_hz": freq_val,
+                    }
+                )
+            ckpt_tmp = os.path.join(out_dir, "checkpoint_latest.pkl.tmp")
+            ckpt_dst = os.path.join(out_dir, "checkpoint_latest.pkl")
+            with open(ckpt_tmp, "wb") as fp:
+                pickle.dump(
+                    {
+                        "epoch": epoch,
+                        "model_state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                        "optimizer_state_dict": optimizer.state_dict(),
+                        "scheduler_state_dict": scheduler.state_dict(),
+                        "saved_traits": saved_traits,
+                        "latest": make_pack(f"Epoch {epoch} (Stopped Evolved)"),
+                        "history": history,
+                        "timelapse_snapshots": timelapse_snapshots,
+                        "x0": x0,
+                        "vol0": vol0,
+                        "cfg": cfg,
+                        "args": dict(vars(args)),
+                        "nan_count": nan_count,
+                        "clip_count": clip_count,
+                        "train_elapsed": time.perf_counter() - t_train_start,
+                    },
+                    fp,
+                    protocol=pickle.HIGHEST_PROTOCOL,
+                )
+            os.replace(ckpt_tmp, ckpt_dst)
+            print(f"[INFO] Graceful stop at epoch {epoch}. Saved resume checkpoint & proceeding to visualization.", flush=True)
+            break
 
     train_elapsed = time.perf_counter() - t_train_start
     print("=" * 94)
@@ -694,13 +912,20 @@ def main():
         A_max=cfg.A_max,
         act_stress_scale=cfg.act_stress_scale,
         ramp_time=cfg.ramp_time,
+        periodic_x=cfg.periodic_x,
         device=cfg.device,
     )
     eval_sim = DiffMLSMPM3DSim(eval_cfg, x0, vol0, allocate_tape_states=False)
-    n_vis_frames = int(round(90 * (eval_steps / float(cfg.n_steps))))
+    n_vis_frames = min(300, max(90, int(round(30.0 * eval_cfg.duration))))
 
     final_key = "best" if ("best" in saved_traits and saved_traits["best"]["v_x_avg"] > saved_traits["final"]["v_x_avg"] * 1.05) else "final"
-    tr_final = saved_traits[final_key]
+    tr_final = dict(saved_traits[final_key])
+    alpha_clean, n_removed_islands = keep_largest_component_3d(
+        tr_final["alpha"], cube_edge=args.cube_edge, thresh=0.25, alpha_min=model.alpha_min
+    )
+    if n_removed_islands > 0:
+        print(f"Cleaned {n_removed_islands} disconnected voxel(s) outside largest connected component before eval.")
+    tr_final["alpha"] = alpha_clean
     rec_final = eval_sim.rollout_record(
         tr_final["alpha"], tr_final["E"], tr_final["bone"], tr_final["fiber_dir"],
         tr_final["c1"], tr_final["s1"], tr_final["c2"], tr_final["s2"], tr_final["omega"],

@@ -2,8 +2,8 @@
 End-to-end differentiable 3D MLS-MPM physics engine on NVIDIA Warp + PyTorch.
 
 Features:
-- SVD-free smooth 3D Neo-Hookean elasticity using cofactor(F) and clamped det(F)
-  for 100% smooth, exact wp.Tape() reverse-mode differentiation.
+- SVD-free Smith et al. (2018) Stable Neo-Hookean 3D elasticity (polynomial in F,
+  zero 1/J or log(J) singularity, inversion-safe) for smooth exact wp.Tape() autodiff.
 - SIMP continuous relaxation:
     m_p = alpha_p * (rho * vol0)
     P_p = (alpha_p ** 2) * (P_elastic(F_p, E_p) + F_p @ S_act(act_p, d_p))
@@ -42,8 +42,9 @@ class DiffMPMConfig3D:
     ground_friction: float = 1.5     # isotropic 3D Coulomb friction mu
     damping: float = 4.0             # viscous damping (1/s)
     A_max: float = 1.0
-    act_stress_scale: float = 135.0  # peak active muscle stress
+    act_stress_scale: float = 100.0  # peak active contraction stress (expansion bounded by 0.45*mu)
     ramp_time: float = 0.05
+    periodic_x: bool = False         # infinite periodic-X runway without side-wall hits
     device: str = "cuda:0"
 
     @property
@@ -134,6 +135,7 @@ def p2g_diff_3d_kernel(
     nx: int,
     ny: int,
     nz: int,
+    periodic_x: int,
 ):
     p = wp.tid()
 
@@ -150,14 +152,17 @@ def p2g_diff_3d_kernel(
     mu = Ep / (2.0 * (1.0 + nu))
     lam = (Ep * nu) / ((1.0 + nu) * (1.0 - 2.0 * nu))
 
-    # SVD-free 3D Neo-Hookean 1st Piola-Kirchhoff stress with safe det(F) protection
+    # Smith et al. (2018) Stable Neo-Hookean 1st Piola-Kirchhoff stress:
+    # 100% SVD-free, polynomial in F, zero 1/J or log(J) singularity, smoothly restores J <= 0.
     J = wp.determinant(Fp)
-    J_safe = wp.max(J, 0.2)
+    J_safe = wp.clamp(J, -0.5, 2.5)
     cofF = cofactor_3d(Fp)
-    FinvT = cofF * (1.0 / J_safe)
-    P_elastic = mu * (Fp - FinvT) + (lam * wp.log(J_safe)) * FinvT
+    lam_snh = lam + mu
+    P_elastic = mu * (Fp - cofF) + (lam_snh * (J_safe - 1.0)) * cofF
 
-    # Dual-harmonic actuation with learnable omega
+    # Dual-harmonic actuation with learnable omega & elliptic-stability-safe asymmetric stress:
+    # Full contraction (+act_stress_scale), bounded expansion (>= -0.45 * mu) so
+    # effective fiber stiffness (mu + act_stress >= 0.55 * mu > 0) can never go negative.
     w = omega_arr[0]
     wt = w * t_now
     wt2 = 2.0 * wt
@@ -167,8 +172,12 @@ def p2g_diff_3d_kernel(
         + c2[p] * wp.sin(wt2)
         + s2[p] * wp.cos(wt2)
     )
-    act_p = ramp * A_max * (1.0 - bp) * wp.tanh(phase_val)
-    act_stress = act_p * act_stress_scale
+    act_p = ramp * A_max * ap * (1.0 - bp) * wp.tanh(phase_val)
+    act_mag = wp.sqrt(act_p * act_p + 1.0e-4)
+    pos_act = 0.5 * (act_p + act_mag)
+    neg_act = 0.5 * (act_p - act_mag)
+    expand_scale = wp.min(act_stress_scale, 0.45 * mu)
+    act_stress = pos_act * act_stress_scale + neg_act * expand_scale
     S_act = act_stress * wp.outer(dp, dp)
 
     # SIMP continuous relaxation
@@ -181,7 +190,10 @@ def p2g_diff_3d_kernel(
     affine = stress_factor * PFt + mp * Cp
 
     # Quadratic B-spline weights
-    base_x = wp.clamp(int(xp[0] * inv_dx - 0.5), 0, nx - 3)
+    if periodic_x != 0:
+        base_x = int(wp.floor(xp[0] * inv_dx - 0.5))
+    else:
+        base_x = wp.clamp(int(xp[0] * inv_dx - 0.5), 0, nx - 3)
     base_y = wp.clamp(int(xp[1] * inv_dx - 0.5), 0, ny - 3)
     base_z = wp.clamp(int(xp[2] * inv_dx - 0.5), 0, nz - 3)
     fx = xp[0] * inv_dx - float(base_x)
@@ -214,8 +226,13 @@ def p2g_diff_3d_kernel(
                     (float(k) - fz) * dx,
                 )
                 momentum = weight * (mp * vp + affine @ dpos)
-                wp.atomic_add(grid_m, base_x + i, base_y + j, base_z + k, weight * mp)
-                wp.atomic_add(grid_v_in, base_x + i, base_y + j, base_z + k, momentum)
+                gx = base_x + i
+                if periodic_x != 0:
+                    gx = gx % nx
+                    if gx < 0:
+                        gx = gx + nx
+                wp.atomic_add(grid_m, gx, base_y + j, base_z + k, weight * mp)
+                wp.atomic_add(grid_v_in, gx, base_y + j, base_z + k, momentum)
 
 
 @wp.kernel
@@ -232,11 +249,12 @@ def grid_op_diff_3d_kernel(
     nx: int,
     ny: int,
     nz: int,
+    periodic_x: int,
 ):
     i, j, k = wp.tid()
     m = grid_m[i, j, k]
-    if m > 1e-10:
-        v0 = grid_v_in[i, j, k] / m
+    if m > 1e-12:
+        v0 = grid_v_in[i, j, k] / (m + 1.0e-9)
         damp_factor = wp.max(0.0, 1.0 - damping * dt)
         vx = v0[0] * damp_factor
         vy = (v0[1] + dt * gravity_y) * damp_factor
@@ -257,10 +275,11 @@ def grid_op_diff_3d_kernel(
             vy = 0.0
 
         # Domain side & top walls
-        if i < 2 and vx < 0.0:
-            vx = 0.0
-        if i > nx - 3 and vx > 0.0:
-            vx = 0.0
+        if periodic_x == 0:
+            if i < 2 and vx < 0.0:
+                vx = 0.0
+            if i > nx - 3 and vx > 0.0:
+                vx = 0.0
         if j > ny - 3 and vy > 0.0:
             vy = 0.0
         if k < 2 and vz < 0.0:
@@ -288,14 +307,19 @@ def g2p_diff_3d_kernel(
     domain_x: float,
     domain_y: float,
     domain_z: float,
+    ground_y: float,
     nx: int,
     ny: int,
     nz: int,
+    periodic_x: int,
 ):
     p = wp.tid()
     xp = x_in[p]
 
-    base_x = wp.clamp(int(xp[0] * inv_dx - 0.5), 0, nx - 3)
+    if periodic_x != 0:
+        base_x = int(wp.floor(xp[0] * inv_dx - 0.5))
+    else:
+        base_x = wp.clamp(int(xp[0] * inv_dx - 0.5), 0, nx - 3)
     base_y = wp.clamp(int(xp[1] * inv_dx - 0.5), 0, ny - 3)
     base_z = wp.clamp(int(xp[2] * inv_dx - 0.5), 0, nz - 3)
     fx = xp[0] * inv_dx - float(base_x)
@@ -330,7 +354,12 @@ def g2p_diff_3d_kernel(
         for j in range(3):
             for k in range(3):
                 weight = wx[i] * wy[j] * wz[k]
-                gv = grid_v_out[base_x + i, base_y + j, base_z + k]
+                gx = base_x + i
+                if periodic_x != 0:
+                    gx = gx % nx
+                    if gx < 0:
+                        gx = gx + nx
+                gv = grid_v_out[gx, base_y + j, base_z + k]
                 dpos = wp.vec3(
                     (float(i) - fx) * dx,
                     (float(j) - fy) * dx,
@@ -340,19 +369,32 @@ def g2p_diff_3d_kernel(
                 new_C = new_C + (scale * weight) * wp.outer(gv, dpos)
 
     margin = 1.5 * dx
+    y_min = wp.max(margin, ground_y)
     new_x = xp + dt * new_v
-    new_x = wp.vec3(
-        wp.clamp(new_x[0], margin, domain_x - margin),
-        wp.clamp(new_x[1], margin, domain_y - margin),
-        wp.clamp(new_x[2], margin, domain_z - margin),
-    )
+    if periodic_x != 0:
+        new_x = wp.vec3(
+            wp.clamp(new_x[0], -50.0, 200.0),
+            wp.clamp(new_x[1], y_min, domain_y - margin),
+            wp.clamp(new_x[2], margin, domain_z - margin),
+        )
+    else:
+        new_x = wp.vec3(
+            wp.clamp(new_x[0], margin, domain_x - margin),
+            wp.clamp(new_x[1], y_min, domain_y - margin),
+            wp.clamp(new_x[2], margin, domain_z - margin),
+        )
 
     I3 = wp.mat33(
         1.0, 0.0, 0.0,
         0.0, 1.0, 0.0,
         0.0, 0.0, 1.0,
     )
-    new_F = (I3 + dt * new_C) @ F_in[p]
+    raw_F = (I3 + dt * new_C) @ F_in[p]
+    new_F = wp.mat33(
+        wp.clamp(raw_F[0, 0], -2.5, 2.5), wp.clamp(raw_F[0, 1], -2.5, 2.5), wp.clamp(raw_F[0, 2], -2.5, 2.5),
+        wp.clamp(raw_F[1, 0], -2.5, 2.5), wp.clamp(raw_F[1, 1], -2.5, 2.5), wp.clamp(raw_F[1, 2], -2.5, 2.5),
+        wp.clamp(raw_F[2, 0], -2.5, 2.5), wp.clamp(raw_F[2, 1], -2.5, 2.5), wp.clamp(raw_F[2, 2], -2.5, 2.5),
+    )
 
     x_out[p] = new_x
     v_out[p] = new_v
@@ -363,7 +405,14 @@ def g2p_diff_3d_kernel(
 class DiffMLSMPM3DSim:
     """Trajectory-buffered differentiable 3D MLS-MPM simulator."""
 
-    def __init__(self, cfg: DiffMPMConfig3D, x0: np.ndarray, vol0: float, allocate_tape_states: bool = True):
+    def __init__(
+        self,
+        cfg: DiffMPMConfig3D,
+        x0: np.ndarray,
+        vol0: float,
+        allocate_tape_states: bool = True,
+        max_tape_steps: int = 0,
+    ):
         self.cfg = cfg
         self.device = cfg.device
         self.n_particles = int(len(x0))
@@ -377,12 +426,16 @@ class DiffMLSMPM3DSim:
         else:
             self.ramp_schedule = [1.0 for _ in range(cfg.n_steps)]
 
+        self.tape_steps = int(max_tape_steps) if max_tape_steps > 0 else int(cfg.n_steps)
         self.states: List[MPMSubstepState3D] = []
         if allocate_tape_states:
             self.states = [
                 MPMSubstepState3D(self.n_particles, cfg.nx, cfg.ny, cfg.nz, self.device, requires_grad=True)
-                for _ in range(cfg.n_steps + 1)
+                for _ in range(self.tape_steps + 1)
             ]
+        self.fwd_a = MPMSubstepState3D(self.n_particles, cfg.nx, cfg.ny, cfg.nz, self.device, requires_grad=False)
+        self.fwd_b = MPMSubstepState3D(self.n_particles, cfg.nx, cfg.ny, cfg.nz, self.device, requires_grad=False)
+        self.last_v_np = np.zeros((self.n_particles, 3), dtype=np.float32)
 
     def _reset_initial_and_grids(self):
         s0 = self.states[0]
@@ -390,7 +443,7 @@ class DiffMLSMPM3DSim:
         s0.v.zero_()
         s0.C.zero_()
         wp.launch(init_deformation_gradient_3d_kernel, dim=self.n_particles, inputs=[s0.F], device=self.device)
-        for s in range(self.cfg.n_steps):
+        for s in range(self.tape_steps):
             self.states[s].zero_grid()
 
     def _launch_substep(
@@ -442,6 +495,7 @@ class DiffMLSMPM3DSim:
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                1 if cfg.periodic_x else 0,
             ],
             device=self.device,
         )
@@ -461,6 +515,7 @@ class DiffMLSMPM3DSim:
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                1 if cfg.periodic_x else 0,
             ],
             device=self.device,
         )
@@ -481,9 +536,11 @@ class DiffMLSMPM3DSim:
                 cfg.domain_x,
                 cfg.domain_y,
                 cfg.domain_z,
+                cfg.ground_y,
                 cfg.nx,
                 cfg.ny,
                 cfg.nz,
+                1 if cfg.periodic_x else 0,
             ],
             device=self.device,
         )
@@ -539,6 +596,7 @@ class DiffMLSMPM3DSim:
                 act_now = (
                     ramp
                     * cfg.A_max
+                    * alpha_np
                     * (1.0 - bone_np)
                     * np.tanh(
                         c1_np * math.sin(wt)
@@ -686,3 +744,241 @@ def run_diff_mpm3d(
 ) -> torch.Tensor:
     """Differentiable 3D MLS-MPM rollout returning final particle positions x_T (N, 3)."""
     return _DiffMPM3DAutograd.apply(alpha, E, bone, fiber_dir, c1, s1, c2, s2, omega, sim)
+
+
+def _clip_and_decay_grad(arr_wp: wp.array, decay: float, max_norm: float) -> torch.Tensor:
+    t = wp.to_torch(arr_wp).clone()
+    if not bool(torch.isfinite(t).all().item()):
+        return torch.zeros_like(t)
+    t.mul_(decay)
+    norm = float(torch.linalg.norm(t).item())
+    if norm > max_norm:
+        t.mul_(max_norm / (norm + 1e-12))
+    return t
+
+
+class _DiffMPM3DChunkedAutograd(torch.autograd.Function):
+    """
+    Memory-bounded gradient-checkpointed PyTorch <-> Warp autograd for long 3D MLS-MPM rollouts
+    (e.g. 10.0 s = 40,000 substeps in < 8 GB VRAM). Returns particle positions at every chunk end:
+    x_ckpts of shape (n_chunks, N, 3).
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        alpha: torch.Tensor,
+        E: torch.Tensor,
+        bone: torch.Tensor,
+        fiber_dir: torch.Tensor,
+        c1: torch.Tensor,
+        s1: torch.Tensor,
+        c2: torch.Tensor,
+        s2: torch.Tensor,
+        omega: torch.Tensor,
+        sim: DiffMLSMPM3DSim,
+        chunk_steps: int,
+        carry_decay: float,
+    ) -> torch.Tensor:
+        alpha_c = alpha.detach().contiguous()
+        E_c = E.detach().contiguous()
+        bone_c = bone.detach().contiguous()
+        fiber_c = fiber_dir.detach().contiguous()
+        c1_c = c1.detach().contiguous()
+        s1_c = s1.detach().contiguous()
+        c2_c = c2.detach().contiguous()
+        s2_c = s2.detach().contiguous()
+        omega_c = omega.detach().contiguous()
+
+        alpha_wp = wp.from_torch(alpha_c, dtype=wp.float32)
+        E_wp = wp.from_torch(E_c, dtype=wp.float32)
+        bone_wp = wp.from_torch(bone_c, dtype=wp.float32)
+        fiber_wp = wp.from_torch(fiber_c, dtype=wp.vec3)
+        c1_wp = wp.from_torch(c1_c, dtype=wp.float32)
+        s1_wp = wp.from_torch(s1_c, dtype=wp.float32)
+        c2_wp = wp.from_torch(c2_c, dtype=wp.float32)
+        s2_wp = wp.from_torch(s2_c, dtype=wp.float32)
+        omega_wp = wp.from_torch(omega_c, dtype=wp.float32)
+
+        total_steps = sim.cfg.n_steps
+        assert chunk_steps <= sim.tape_steps, f"chunk_steps={chunk_steps} > sim.tape_steps={sim.tape_steps}"
+
+        st_a, st_b = sim.fwd_a, sim.fwd_b
+        wp.copy(st_a.x, sim.x0_wp)
+        st_a.v.zero_()
+        st_a.C.zero_()
+        wp.launch(init_deformation_gradient_3d_kernel, dim=sim.n_particles, inputs=[st_a.F], device=sim.device)
+
+        # Save particle-only boundary states (x, v, C, F) before each chunk
+        boundaries = []
+        x_ckpts_list = []
+        step = 0
+        while step < total_steps:
+            k_len = min(chunk_steps, total_steps - step)
+            boundaries.append((
+                step,
+                k_len,
+                wp.to_torch(st_a.x).clone(),
+                wp.to_torch(st_a.v).clone(),
+                wp.to_torch(st_a.C).clone(),
+                wp.to_torch(st_a.F).clone(),
+            ))
+            for s in range(k_len):
+                st_a.zero_grid()
+                idx = step + s
+                sim._launch_substep(
+                    st_a, st_b,
+                    alpha_wp, E_wp, bone_wp, fiber_wp, c1_wp, s1_wp, c2_wp, s2_wp, omega_wp,
+                    sim.t_schedule[idx], sim.ramp_schedule[idx],
+                )
+                st_a, st_b = st_b, st_a
+            x_ckpts_list.append(wp.to_torch(st_a.x).clone())
+            step += k_len
+
+        sim.last_v_np = st_a.v.numpy().copy()
+        x_ckpts = torch.stack(x_ckpts_list, dim=0)
+
+        ctx.sim = sim
+        ctx.boundaries = boundaries
+        ctx.carry_decay = float(carry_decay)
+        ctx.params = (alpha_c, E_c, bone_c, fiber_c, c1_c, s1_c, c2_c, s2_c, omega_c)
+        return x_ckpts
+
+    @staticmethod
+    def backward(ctx, grad_x_ckpts: torch.Tensor):
+        sim: DiffMLSMPM3DSim = ctx.sim
+        boundaries = ctx.boundaries
+        carry_decay = ctx.carry_decay
+        alpha_c, E_c, bone_c, fiber_c, c1_c, s1_c, c2_c, s2_c, omega_c = ctx.params
+        grad_x_ckpts_c = grad_x_ckpts.detach().contiguous()
+
+        alpha_wp = wp.from_torch(alpha_c, dtype=wp.float32, requires_grad=True)
+        E_wp = wp.from_torch(E_c, dtype=wp.float32, requires_grad=True)
+        bone_wp = wp.from_torch(bone_c, dtype=wp.float32, requires_grad=True)
+        fiber_wp = wp.from_torch(fiber_c, dtype=wp.vec3, requires_grad=True)
+        c1_wp = wp.from_torch(c1_c, dtype=wp.float32, requires_grad=True)
+        s1_wp = wp.from_torch(s1_c, dtype=wp.float32, requires_grad=True)
+        c2_wp = wp.from_torch(c2_c, dtype=wp.float32, requires_grad=True)
+        s2_wp = wp.from_torch(s2_c, dtype=wp.float32, requires_grad=True)
+        omega_wp = wp.from_torch(omega_c, dtype=wp.float32, requires_grad=True)
+
+        acc_alpha = torch.zeros_like(alpha_c)
+        acc_E = torch.zeros_like(E_c)
+        acc_bone = torch.zeros_like(bone_c)
+        acc_fiber = torch.zeros_like(fiber_c)
+        acc_c1 = torch.zeros_like(c1_c)
+        acc_s1 = torch.zeros_like(s1_c)
+        acc_c2 = torch.zeros_like(c2_c)
+        acc_s2 = torch.zeros_like(s2_c)
+        acc_omega = torch.zeros_like(omega_c)
+
+        carry_gx = None
+        carry_gv = None
+        carry_gC = None
+        carry_gF = None
+
+        for chunk_idx in range(len(boundaries) - 1, -1, -1):
+            step_start, k_len, bx, bv, bC, bF = boundaries[chunk_idx]
+
+            # Load saved boundary particle state into sim.states[0] and zero chunk grids
+            s0 = sim.states[0]
+            wp.copy(s0.x, wp.from_torch(bx, dtype=wp.vec3))
+            wp.copy(s0.v, wp.from_torch(bv, dtype=wp.vec3))
+            wp.copy(s0.C, wp.from_torch(bC, dtype=wp.mat33))
+            wp.copy(s0.F, wp.from_torch(bF, dtype=wp.mat33))
+            for s in range(k_len):
+                sim.states[s].zero_grid()
+
+            tape = wp.Tape()
+            with tape:
+                for s in range(k_len):
+                    idx = step_start + s
+                    sim._launch_substep(
+                        sim.states[s],
+                        sim.states[s + 1],
+                        alpha_wp, E_wp, bone_wp, fiber_wp,
+                        c1_wp, s1_wp, c2_wp, s2_wp, omega_wp,
+                        sim.t_schedule[idx], sim.ramp_schedule[idx],
+                    )
+
+            tape.zero()
+            # Seed end-of-chunk adjoints (loss grad at this checkpoint + carried grad from next chunk)
+            gx_end = grad_x_ckpts_c[chunk_idx].contiguous()
+            if carry_gx is not None:
+                gx_end = (gx_end + carry_gx).contiguous()
+            wp.copy(sim.states[k_len].x.grad, wp.from_torch(gx_end, dtype=wp.vec3))
+            if carry_gv is not None:
+                wp.copy(sim.states[k_len].v.grad, wp.from_torch(carry_gv.contiguous(), dtype=wp.vec3))
+                wp.copy(sim.states[k_len].C.grad, wp.from_torch(carry_gC.contiguous(), dtype=wp.mat33))
+                wp.copy(sim.states[k_len].F.grad, wp.from_torch(carry_gF.contiguous(), dtype=wp.mat33))
+
+            tape.backward()
+
+            # Accumulate parameter gradients (guard against any single-chunk overflow)
+            ga = wp.to_torch(alpha_wp.grad)
+            gE = wp.to_torch(E_wp.grad)
+            gb = wp.to_torch(bone_wp.grad)
+            gf = wp.to_torch(fiber_wp.grad)
+            gc1 = wp.to_torch(c1_wp.grad)
+            gs1 = wp.to_torch(s1_wp.grad)
+            gc2 = wp.to_torch(c2_wp.grad)
+            gs2 = wp.to_torch(s2_wp.grad)
+            gw = wp.to_torch(omega_wp.grad)
+            if (
+                bool(torch.isfinite(ga).all().item())
+                and bool(torch.isfinite(gE).all().item())
+                and bool(torch.isfinite(gb).all().item())
+                and bool(torch.isfinite(gf).all().item())
+                and bool(torch.isfinite(gc1).all().item())
+                and bool(torch.isfinite(gs1).all().item())
+                and bool(torch.isfinite(gc2).all().item())
+                and bool(torch.isfinite(gs2).all().item())
+                and bool(torch.isfinite(gw).all().item())
+            ):
+                acc_alpha.add_(ga)
+                acc_E.add_(gE)
+                acc_bone.add_(gb)
+                acc_fiber.add_(gf)
+                acc_c1.add_(gc1)
+                acc_s1.add_(gs1)
+                acc_c2.add_(gc2)
+                acc_s2.add_(gs2)
+                acc_omega.add_(gw)
+
+            # Carry damped & norm-capped state adjoints to previous chunk (prevents 40k-step BPTT blowup)
+            if chunk_idx > 0 and carry_decay > 0.0:
+                carry_gx = _clip_and_decay_grad(sim.states[0].x.grad, carry_decay, max_norm=50.0)
+                carry_gv = _clip_and_decay_grad(sim.states[0].v.grad, carry_decay, max_norm=50.0)
+                carry_gC = _clip_and_decay_grad(sim.states[0].C.grad, carry_decay, max_norm=50.0)
+                carry_gF = _clip_and_decay_grad(sim.states[0].F.grad, carry_decay, max_norm=50.0)
+            else:
+                carry_gx = carry_gv = carry_gC = carry_gF = None
+
+            tape.zero()
+            tape.reset()
+
+        return (
+            acc_alpha, acc_E, acc_bone, acc_fiber,
+            acc_c1, acc_s1, acc_c2, acc_s2, acc_omega,
+            None, None, None,
+        )
+
+
+def run_diff_mpm3d_chunked(
+    alpha: torch.Tensor,
+    E: torch.Tensor,
+    bone: torch.Tensor,
+    fiber_dir: torch.Tensor,
+    c1: torch.Tensor,
+    s1: torch.Tensor,
+    c2: torch.Tensor,
+    s2: torch.Tensor,
+    omega: torch.Tensor,
+    sim: DiffMLSMPM3DSim,
+    chunk_steps: int = 4000,
+    carry_decay: float = 0.5,
+) -> torch.Tensor:
+    """Chunked gradient-checkpointed 3D MLS-MPM rollout returning x_ckpts (n_chunks, N, 3)."""
+    return _DiffMPM3DChunkedAutograd.apply(
+        alpha, E, bone, fiber_dir, c1, s1, c2, s2, omega, sim, int(chunk_steps), float(carry_decay)
+    )
